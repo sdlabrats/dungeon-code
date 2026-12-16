@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Dungeon Code — Automated Engine & 26-Level Tests</title>
+    <style>
+      body {
+        font-family: Consolas, monospace;
+        background: #14110f;
+        color: #f3eadb;
+        padding: 24px;
+      }
+      .pass { color: #4ade80; }
+      .fail { color: #f87171; font-weight: bold; }
+      #summary { font-size: 1.2rem; margin-bottom: 16px; }
+      li { margin: 4px 0; }
+    </style>
+  </head>
+  <body>
+    <h1>Dungeon Code Test Suite</h1>
+    <div id="summary">Running tests...</div>
+    <ul id="results"></ul>
+
+    <script type="module">
+      import { REALMS, LEVELS } from '../levels/index.js';
+      import { staticCheckPython, runSandboxedPython } from '../src/python/runner.js';
+      import { autocorrectPython } from '../src/python/autocorrect.js';
+
+      const resultsEl = document.getElementById('results');
+      const summaryEl = document.getElementById('summary');
+      let passed = 0;
+      let failed = 0;
+
+      function assert(name, condition, detail = '') {
+        const li = document.createElement('li');
+        if (condition) {
+          passed += 1;
+          li.className = 'pass';
+          li.textContent = `PASS: ${name}`;
+        } else {
+          failed += 1;
+          li.className = 'fail';
+          li.textContent = `FAIL: ${name}${detail ? ' — ' + detail : ''}`;
+        }
+        resultsEl.appendChild(li);
+      }
+
+      // 1. Python Autocorrection tests
+      {
+        const fixColon = autocorrectPython('if hero.sees_ogre()\n\thero.attack()\n');
+        assert('Autocorrect adds missing trailing colon', fixColon.corrected.includes('hero.sees_ogre():'));
+
+        const fixElif = autocorrectPython('else if x = 5\n\thero.say("ok")\n');
+        assert(
+          'Autocorrect fixes else if, = in condition, and missing colon',
+          fixElif.corrected.includes('elif x == 5:')
+        );
+
+        const fixCamel = autocorrectPython('Hero.moveRight(2)\n');
+        assert('Autocorrect fixes Hero.moveRight -> hero.move_right', fixCamel.corrected.includes('hero.move_right(2)'));
+
+        const fixSpaces = autocorrectPython('if True:\n    hero.move_right(1)\n');
+        assert('Autocorrect converts 4-space indent to tab', fixSpaces.corrected.includes('\thero.move_right(1)'));
+      }
+
+      // 2. Dynamic Python & safety checks
+      {
+        const dyn = staticCheckPython('x = 3\nx = "ogre"\nhero.say(x)\n');
+        assert('Dynamic variable reassignment works without type annotations', dyn.ok, JSON.stringify(dyn.diagnostics));
+
+        const presetCheck = staticCheckPython('hero.unlock(gate_code)\n', ['gate_code']);
+        assert('Preset dynamic variable passes static check', presetCheck.ok, JSON.stringify(presetCheck.diagnostics));
+
+        const badHeroArg = staticCheckPython('hero.move_right("3")\n');
+        assert('Rejects str passed to hero.move_right', !badHeroArg.ok);
+
+        const badOp = staticCheckPython('z = "ogre" + 5\n');
+        assert('Rejects str + int', !badOp.ok);
+      }
+
+      // 3. Sandbox security tests
+      {
+        const imp = staticCheckPython('import os\n');
+        assert('Sandbox blocks import statement', !imp.ok && imp.diagnostics[0].kind === 'sandbox');
+
+        const evl = staticCheckPython('eval("1+1")\n');
+        assert('Sandbox blocks eval()', !evl.ok && evl.diagnostics[0].kind === 'sandbox');
+
+        const infLoop = await runSandboxedPython('while True:\n\tx = 1\n', LEVELS[0]);
+        assert('Sandbox terminates infinite while loop', !infLoop.ok && infLoop.diagnostics[0].kind === 'sandbox');
+
+        const infRec = await runSandboxedPython('def boom():\n\tboom()\nboom()\n', LEVELS[0]);
+        assert('Sandbox catches infinite recursion', !infRec.ok && infRec.diagnostics[0].kind === 'sandbox');
+      }
+
+      // 4. All 6 Realms & 26 level solutions pass across EVERY random roll!
+      assert('Total realms equals 6', REALMS.length === 6);
+      assert('Total campaign levels equals 26', LEVELS.length === 26);
+
+      for (const lvl of LEVELS) {
+        const rts = lvl.randomTiles || [];
+        const randOgres = (lvl.ogres || []).filter((o) => Array.isArray(o.randomHp));
+        const presets = lvl.presetVariables || [];
+
+        if (rts.length === 1) {
+          const rt = rts[0];
+          const key = `${rt.x},${rt.y}`;
+          for (const opt of rt.options) {
+            const res = await runSandboxedPython(lvl.solutionCode, lvl, {
+              forcedChoices: { [key]: opt },
+            });
+            assert(
+              `Level ${lvl.order} (${lvl.nodeLabel}) wins when cyan tile rolls '${opt}'`,
+              res.ok && res.levelWon,
+              res.ok ? JSON.stringify(res.objectiveStatuses) : JSON.stringify(res.diagnostics)
+            );
+          }
+        } else if (rts.length === 2) {
+          const [r1, r2] = rts;
+          for (const o1 of r1.options) {
+            for (const o2 of r2.options) {
+              const res = await runSandboxedPython(lvl.solutionCode, lvl, {
+                forcedChoices: { [`${r1.x},${r1.y}`]: o1, [`${r2.x},${r2.y}`]: o2 },
+              });
+              assert(
+                `Level ${lvl.order} (${lvl.nodeLabel}) wins on (${o1}, ${o2})`,
+                res.ok && res.levelWon,
+                res.ok ? JSON.stringify(res.objectiveStatuses) : JSON.stringify(res.diagnostics)
+              );
+            }
+          }
+        } else if (randOgres.length > 0) {
+          const ogre = randOgres[0];
+          const forcedOgreHps = {};
+          for (const o of randOgres) forcedOgreHps[`${o.x},${o.y}`] = o.randomHp[1];
+          const resMax = await runSandboxedPython(lvl.solutionCode, lvl, { forcedOgreHps });
+          assert(
+            `Level ${lvl.order} (${lvl.nodeLabel}) wins at max random HP`,
+            resMax.ok && resMax.levelWon,
+            resMax.ok ? JSON.stringify(resMax.objectiveStatuses) : JSON.stringify(resMax.diagnostics)
+          );
+        } else if (presets.length > 0) {
+          const pv = presets[0];
+          const res = await runSandboxedPython(lvl.solutionCode, lvl, {
+            forcedPresets: { [pv.name]: pv.max },
+          });
+          assert(
+            `Level ${lvl.order} (${lvl.nodeLabel}) wins with preset ${pv.name}=${pv.max}`,
+            res.ok && res.levelWon,
+            res.ok ? JSON.stringify(res.objectiveStatuses) : JSON.stringify(res.diagnostics)
+          );
+        } else {
+          const res = await runSandboxedPython(lvl.solutionCode, lvl);
+          assert(
+            `Level ${lvl.order} (${lvl.nodeLabel}) wins`,
+            res.ok && res.levelWon,
+            res.ok ? JSON.stringify(res.objectiveStatuses) : JSON.stringify(res.diagnostics)
+          );
+        }
+      }
+
+      summaryEl.textContent = `Completed: ${passed} passed, ${failed} failed (Total ${passed + failed})`;
+      summaryEl.className = failed === 0 ? 'pass' : 'fail';
+      window.__TEST_RESULTS__ = { passed, failed };
+    </script>
+  </body>
+</html>
